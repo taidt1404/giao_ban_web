@@ -12,13 +12,24 @@ import {
   formatDisplayDate,
 } from '../utils/dailyStorage';
 
+type PreviousDayInpatient = {
+  date: string;
+  inpatient: InpatientReportData;
+};
+
 type Props = {
   data: InpatientReportData;
   currentDate?: string;
+  previousInpatientData?: PreviousDayInpatient | null;
   onChange?: (next: InpatientReportData) => void;
 };
 
-export default function Slide4Preview({ data, currentDate, onChange }: Props) {
+export default function Slide4Preview({
+  data,
+  currentDate,
+  previousInpatientData,
+  onChange,
+}: Props) {
   const isEditable = Boolean(onChange);
 
   // Tính dòng TỔNG cộng dồn
@@ -56,11 +67,12 @@ export default function Slide4Preview({ data, currentDate, onChange }: Props) {
     };
   }, [data.departments]);
 
-  // Kiểm tra ngày trước
+  // Kiểm tra ngày trước (ưu tiên dữ liệu lấy từ Server truyền xuống)
   const previousData = useMemo(() => {
+    if (previousInpatientData !== undefined) return previousInpatientData;
     if (!currentDate) return null;
     return getPreviousDayInpatientData(currentDate);
-  }, [currentDate]);
+  }, [previousInpatientData, currentDate]);
 
   const syncStatus = useMemo(() => {
     if (!previousData) return null;

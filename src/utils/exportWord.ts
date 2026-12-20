@@ -141,12 +141,12 @@ function createHeaderCell(
   bgOrOptions?:
     | string
     | {
-        verticalMerge?: (typeof VerticalMergeType)[keyof typeof VerticalMergeType];
-        columnSpan?: number;
-        fill?: string;
-        fontSize?: number;
-        color?: string;
-      },
+      verticalMerge?: (typeof VerticalMergeType)[keyof typeof VerticalMergeType];
+      columnSpan?: number;
+      fill?: string;
+      fontSize?: number;
+      color?: string;
+    },
   textColor?: string,
 ): TableCell {
   let fill = '3B6BB5';
@@ -1001,7 +1001,7 @@ export async function downloadGiaoBanWord(
         new TableRow({
           children: [
             createHeaderCell('STT', 5, 'FAFAFA', '000000'),
-            createHeaderCell('Họ và tên/tuổi/địa chỉ/giờ', 15, 'FAFAFA', '000000'),
+            createHeaderCell('Họ và tên/tuổi/địa chỉ/giờ/bs khám', 15, 'FAFAFA', '000000'),
             createHeaderCell('Lý do khám / chẩn đoán sơ bộ', 31, 'FAFAFA', '000000'),
             createHeaderCell('Cận lâm sàng', 22, 'FAFAFA', '000000'),
             createHeaderCell('Chẩn đoán', 13, 'FAFAFA', '000000'),

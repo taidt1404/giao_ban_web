@@ -1,5 +1,6 @@
 import http from 'http';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -8,13 +9,149 @@ const __dirname = path.dirname(__filename);
 
 const PORT = process.env.PORT || 8080;
 const DIST_DIR = path.join(__dirname, 'dist');
-const DATA_DIR = path.join(__dirname, 'server-data');
+const DATA_DIR = process.env.GIAO_BAN_DATA_DIR || path.join(__dirname, 'server-data');
 const BUNDLES_DIR = path.join(DATA_DIR, 'bundles');
+const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const DATES_FILE = path.join(DATA_DIR, 'dates-index.json');
+const MAX_BACKUPS_PER_DATE = 12;
+const BACKUP_COOLDOWN_MS = Number(process.env.BACKUP_COOLDOWN_MS ?? 10 * 60 * 1000);
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+function getVietnamDateStr(date = new Date()) {
+  const vn = new Date(date.getTime() + VN_OFFSET_MS);
+  const y = vn.getUTCFullYear();
+  const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(vn.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function toVietnamIsoString(date = new Date()) {
+  const vn = new Date(date.getTime() + VN_OFFSET_MS);
+  const y = vn.getUTCFullYear();
+  const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(vn.getUTCDate()).padStart(2, '0');
+  const hh = String(vn.getUTCHours()).padStart(2, '0');
+  const mm = String(vn.getUTCMinutes()).padStart(2, '0');
+  const ss = String(vn.getUTCSeconds()).padStart(2, '0');
+  const ms = String(vn.getUTCMilliseconds()).padStart(3, '0');
+  return `${y}-${m}-${d}T${hh}:${mm}:${ss}.${ms}+07:00`;
+}
 
 // Khởi tạo thư mục lưu trữ dữ liệu tập trung
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(BUNDLES_DIR)) fs.mkdirSync(BUNDLES_DIR, { recursive: true });
+if (!fs.existsSync(BACKUPS_DIR)) fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+
+function getComparableBundleContent(rawJson) {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (parsed && typeof parsed === 'object') {
+      const { updatedAt: _ignored, ...rest } = parsed;
+      return JSON.stringify(rest);
+    }
+  } catch {}
+  return rawJson;
+}
+
+function backupExistingBundle(dateStr, reason = 'save', now = new Date()) {
+  try {
+    const filePath = path.join(BUNDLES_DIR, `${dateStr}.json`);
+    if (!fs.existsSync(filePath)) return null;
+
+    const currentContent = fs.readFileSync(filePath, 'utf-8');
+    const currentComparable = getComparableBundleContent(currentContent);
+    // Tách thư mục sao lưu theo đúng ngày Việt Nam (+07:00) tại thời điểm lưu
+    const backupDateDirStr = getVietnamDateStr(now);
+    const dateBackupDir = path.join(BACKUPS_DIR, backupDateDirStr);
+    if (!fs.existsSync(dateBackupDir)) fs.mkdirSync(dateBackupDir, { recursive: true });
+
+    const existingBackups = fs
+      .readdirSync(dateBackupDir)
+      .filter((f) => f.startsWith(`${dateStr}_`) && f.endsWith('.json'))
+      .sort()
+      .reverse();
+
+    const isRiskyAction =
+      reason === 'overwrite' ||
+      reason === 'delete' ||
+      reason === 'before-restore' ||
+      reason === 'before-import';
+
+    if (existingBackups.length > 0) {
+      const latestPath = path.join(dateBackupDir, existingBackups[0]);
+      try {
+        const latestContent = fs.readFileSync(latestPath, 'utf-8');
+        if (getComparableBundleContent(latestContent) === currentComparable) {
+          return existingBackups[0];
+        }
+        if (!isRiskyAction) {
+          const stat = fs.statSync(latestPath);
+          if (now.getTime() - stat.mtimeMs < BACKUP_COOLDOWN_MS) {
+            return existingBackups[0];
+          }
+        }
+      } catch {}
+    }
+
+    const safeReason = String(reason).replace(/[^a-zA-Z0-9_-]/g, '') || 'save';
+    const ts = toVietnamIsoString(now).replace(/[:.]/g, '-');
+    const backupFileName = `${dateStr}_${ts}_${safeReason}.json`;
+    const backupFilePath = path.join(dateBackupDir, backupFileName);
+    fs.writeFileSync(backupFilePath, currentContent, 'utf-8');
+
+    // Giữ tối đa MAX_BACKUPS_PER_DATE bản sao lưu gần nhất cho từng ngày báo cáo trong thư mục
+    const updatedBackups = fs
+      .readdirSync(dateBackupDir)
+      .filter((f) => f.startsWith(`${dateStr}_`) && f.endsWith('.json'))
+      .sort()
+      .reverse();
+    for (const oldFile of updatedBackups.slice(MAX_BACKUPS_PER_DATE)) {
+      try {
+        fs.unlinkSync(path.join(dateBackupDir, oldFile));
+      } catch {}
+    }
+
+    return backupFileName;
+  } catch (err) {
+    console.error(`Lỗi khi sao lưu bundle ngày ${dateStr}:`, err);
+    return null;
+  }
+}
+
+function findBackupsForReportDate(dateStr) {
+  if (!fs.existsSync(BACKUPS_DIR)) return [];
+  const results = [];
+  const subDirs = fs
+    .readdirSync(BACKUPS_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+
+  for (const dirName of subDirs) {
+    const dirPath = path.join(BACKUPS_DIR, dirName);
+    const files = fs
+      .readdirSync(dirPath)
+      .filter(
+        (f) =>
+          f.endsWith('.json') &&
+          (f.startsWith(`${dateStr}_`) || (dirName === dateStr && !/^\d{4}-\d{2}-\d{2}_/.test(f))),
+      );
+
+    for (const filename of files) {
+      const fullPath = path.join(dirPath, filename);
+      const stat = fs.statSync(fullPath);
+      results.push({
+        filename,
+        fullPath,
+        backupDateDir: dirName,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        mtime: toVietnamIsoString(stat.mtime),
+      });
+    }
+  }
+
+  return results.sort((a, b) => b.mtimeMs - a.mtimeMs || b.filename.localeCompare(a.filename));
+}
 
 function getSavedDates() {
   try {
@@ -326,15 +463,43 @@ const server = http.createServer(async (req, res) => {
       if (cleanUrl === '/api/bundle' && method === 'POST') {
         const payload = await readJsonBody(req);
         const bundle = payload?.bundle;
+        const force = Boolean(payload?.force);
+        const baseUpdatedAt = payload?.baseUpdatedAt;
+
         if (!bundle || !bundle.date || !/^\d{4}-\d{2}-\d{2}$/.test(bundle.date)) {
           return sendJson(res, 400, { error: 'Bundle không hợp lệ hoặc thiếu ngày' });
         }
 
         const dateStr = bundle.date;
         const filePath = path.join(BUNDLES_DIR, `${dateStr}.json`);
+
+        // Kiểm tra xung đột nếu bản trên server mới hơn bản client đang chỉnh sửa
+        if (fs.existsSync(filePath) && !force && baseUpdatedAt !== undefined) {
+          try {
+            const existing = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+            const serverTime = existing?.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+            const baseTime = baseUpdatedAt ? new Date(baseUpdatedAt).getTime() : 0;
+            if (baseUpdatedAt === null || (serverTime > 0 && serverTime > baseTime)) {
+              console.warn(
+                `[XUNG ĐỘT LƯU] Ngày ${dateStr} từ IP ${req.socket.remoteAddress} bị từ chối vì máy khác đã cập nhật lúc ${existing?.updatedAt}`,
+              );
+              return sendJson(res, 409, {
+                conflict: true,
+                error: 'Dữ liệu ngày này vừa được máy khác cập nhật trước đó.',
+                serverUpdatedAt: existing?.updatedAt || null,
+              });
+            }
+          } catch {
+            // Nếu file cũ bị hỏng JSON, vẫn sao lưu lại rồi ghi đè
+          }
+        }
+
+        // Tự động sao lưu bản cũ trước khi ghi đè
+        backupExistingBundle(dateStr, force ? 'overwrite' : 'save');
+
         const updatedBundle = {
           ...bundle,
-          updatedAt: new Date().toISOString(),
+          updatedAt: toVietnamIsoString(),
         };
 
         fs.writeFileSync(filePath, JSON.stringify(updatedBundle, null, 2), 'utf-8');
@@ -347,14 +512,18 @@ const server = http.createServer(async (req, res) => {
         }
 
         console.log(`[LƯU MÁY CHỦ] Đã lưu dữ liệu ngày ${dateStr} thành công từ IP: ${req.socket.remoteAddress}`);
-        return sendJson(res, 200, { success: true, date: dateStr });
+        return sendJson(res, 200, { success: true, date: dateStr, updatedAt: updatedBundle.updatedAt });
       }
 
       // 5. Xóa dữ liệu của 1 ngày: DELETE /api/bundle/YYYY-MM-DD
       if (cleanUrl.startsWith('/api/bundle/') && method === 'DELETE') {
         const dateStr = cleanUrl.replace('/api/bundle/', '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+          return sendJson(res, 400, { error: 'Định dạng ngày không hợp lệ (cần YYYY-MM-DD)' });
+        }
         const filePath = path.join(BUNDLES_DIR, `${dateStr}.json`);
         if (fs.existsSync(filePath)) {
+          backupExistingBundle(dateStr, 'delete');
           fs.unlinkSync(filePath);
         }
         const dates = getSavedDates().filter((d) => d !== dateStr);
@@ -362,7 +531,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: true, deletedDate: dateStr });
       }
 
-      // 6. Đồng bộ toàn bộ dữ liệu từ LocalStorage máy client lên Server: POST /api/sync-legacy
+      // 6. Đồng bộ các ngày CHƯA CÓ trên Server từ LocalStorage máy client: POST /api/sync-legacy
       if (cleanUrl === '/api/sync-legacy' && method === 'POST') {
         const payload = await readJsonBody(req);
         const allData = payload?.allData || {};
@@ -374,25 +543,8 @@ const server = http.createServer(async (req, res) => {
         for (const d of clientDates) {
           if (/^\d{4}-\d{2}-\d{2}$/.test(d) && allData[d]) {
             const filePath = path.join(BUNDLES_DIR, `${d}.json`);
-            // Nếu trên server chưa có, hoặc dữ liệu client có updatedAt mới hơn -> lưu vào server
-            let shouldSave = false;
+            // CHỈ đẩy lên nếu trên server CHƯA TỒN TẠI ngày đó (tránh lấy cache cũ ghi đè server)
             if (!fs.existsSync(filePath)) {
-              shouldSave = true;
-            } else {
-              try {
-                const existing = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-                if (
-                  new Date(allData[d].updatedAt || 0) >
-                  new Date(existing.updatedAt || 0)
-                ) {
-                  shouldSave = true;
-                }
-              } catch {
-                shouldSave = true;
-              }
-            }
-
-            if (shouldSave) {
               fs.writeFileSync(filePath, JSON.stringify(allData[d], null, 2), 'utf-8');
               if (!currentDates.includes(d)) {
                 currentDates.push(d);
@@ -402,9 +554,91 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
-        saveSavedDates(currentDates);
-        console.log(`[ĐỒNG BỘ] Đã đồng bộ ${syncedCount} ngày từ trình duyệt lên máy chủ!`);
+        if (syncedCount > 0) {
+          saveSavedDates(currentDates);
+          console.log(`[ĐỒNG BỘ] Đã bổ sung ${syncedCount} ngày chưa có từ trình duyệt lên máy chủ!`);
+        }
         return sendJson(res, 200, { success: true, syncedCount, totalDates: currentDates.length });
+      }
+
+      // 6b. Xem danh sách backup của 1 ngày (quản trị): GET /api/backups/YYYY-MM-DD
+      if (cleanUrl.startsWith('/api/backups/') && method === 'GET') {
+        const dateStr = cleanUrl.replace('/api/backups/', '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+          return sendJson(res, 400, { error: 'Định dạng ngày không hợp lệ (cần YYYY-MM-DD)' });
+        }
+        const backups = findBackupsForReportDate(dateStr).map(({ filename, backupDateDir, size, mtime }) => ({
+          filename,
+          backupDateDir,
+          size,
+          mtime,
+        }));
+        return sendJson(res, 200, { date: dateStr, backups });
+      }
+
+      // 6c. Khôi phục 1 bản backup (quản trị): POST /api/restore-backup
+      if (cleanUrl === '/api/restore-backup' && method === 'POST') {
+        const payload = await readJsonBody(req);
+        const dateStr = payload?.date;
+        const filename = payload?.filename;
+        if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !filename || path.basename(filename) !== filename || !filename.endsWith('.json')) {
+          return sendJson(res, 400, { error: 'Tham số khôi phục không hợp lệ' });
+        }
+        const matchedBackup = findBackupsForReportDate(dateStr).find((item) => item.filename === filename);
+        if (!matchedBackup || !fs.existsSync(matchedBackup.fullPath)) {
+          return sendJson(res, 404, { error: 'Không tìm thấy file sao lưu' });
+        }
+        const backupContent = fs.readFileSync(matchedBackup.fullPath, 'utf-8');
+        const parsed = JSON.parse(backupContent);
+        backupExistingBundle(dateStr, 'before-restore');
+        const restored = {
+          ...parsed,
+          updatedAt: toVietnamIsoString(),
+        };
+        const targetPath = path.join(BUNDLES_DIR, `${dateStr}.json`);
+        fs.writeFileSync(targetPath, JSON.stringify(restored, null, 2), 'utf-8');
+        const dates = getSavedDates();
+        if (!dates.includes(dateStr)) {
+          dates.push(dateStr);
+          saveSavedDates(dates);
+        }
+        console.log(`[KHÔI PHỤC] Đã khôi phục ngày ${dateStr} từ ${filename}`);
+        return sendJson(res, 200, { success: true, date: dateStr, updatedAt: restored.updatedAt });
+      }
+
+      // 6d. Nhập nhiều ngày từ file sao lưu JSON (kèm backup bản cũ trước khi đè): POST /api/import-bundles
+      if (cleanUrl === '/api/import-bundles' && method === 'POST') {
+        const payload = await readJsonBody(req);
+        const bundles = payload?.bundles;
+        if (!bundles || typeof bundles !== 'object') {
+          return sendJson(res, 400, { error: 'Dữ liệu nhập không hợp lệ' });
+        }
+
+        const currentDates = new Set(getSavedDates());
+        let importedCount = 0;
+
+        for (const [dateStr, rawBundle] of Object.entries(bundles)) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !rawBundle || typeof rawBundle !== 'object') {
+            continue;
+          }
+          const filePath = path.join(BUNDLES_DIR, `${dateStr}.json`);
+          if (fs.existsSync(filePath)) {
+            backupExistingBundle(dateStr, 'before-import');
+          }
+          const normalizedBundle = {
+            ...rawBundle,
+            date: dateStr,
+            updatedAt: rawBundle.updatedAt || toVietnamIsoString(),
+          };
+          fs.writeFileSync(filePath, JSON.stringify(normalizedBundle, null, 2), 'utf-8');
+          currentDates.add(dateStr);
+          importedCount++;
+        }
+
+        const sortedDates = Array.from(currentDates).sort().reverse();
+        saveSavedDates(sortedDates);
+        console.log(`[NHẬP SAO LƯU] Đã nhập ${importedCount} ngày lên máy chủ từ IP: ${req.socket.remoteAddress}`);
+        return sendJson(res, 200, { success: true, importedCount, dates: sortedDates });
       }
 
       // 7. Xuất toàn bộ dữ liệu backup từ server: GET /api/export-all
@@ -421,7 +655,7 @@ const server = http.createServer(async (req, res) => {
         }
         return sendJson(res, 200, {
           exportVersion: '1.0',
-          exportedAt: new Date().toISOString(),
+          exportedAt: toVietnamIsoString(),
           allData,
           dates,
         });
@@ -429,6 +663,15 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 404, { error: 'API endpoint không tồn tại' });
     } catch (err) {
+      if (
+        err?.code === 'ECONNRESET' ||
+        err?.message === 'aborted' ||
+        req.destroyed ||
+        res.writableEnded
+      ) {
+        console.log(`[KẾT NỐI] Client (${req.socket?.remoteAddress || '?'}) ngắt kết nối giữa chừng.`);
+        return;
+      }
       console.error('Lỗi xử lý API:', err);
       return sendJson(res, 500, { error: err.message || 'Lỗi máy chủ' });
     }
@@ -504,13 +747,44 @@ function autoRepairAllBundles() {
 
 autoRepairAllBundles();
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('\n===============================================================');
-  console.log('   HỆ THỐNG BÁO CÁO GIAO BAN BỆNH VIỆN - MÁY CHỦ LƯU TRỮ CHUNG  ');
-  console.log('===============================================================');
-  console.log(`- Xem tại máy chủ:         http://localhost:${PORT}`);
-  console.log(`- Các khoa phòng truy cập:   http://192.168.110.110:${PORT}`);
-  console.log(`- Thư mục lưu dữ liệu chung: ${DATA_DIR}`);
-  console.log('===============================================================');
-  console.log(' [!] Toàn bộ dữ liệu của các khoa phòng sẽ được lưu chung tại đây.\n');
-});
+function getLocalLanIps() {
+  const ips = [];
+  try {
+    const nets = os.networkInterfaces();
+    for (const entries of Object.values(nets)) {
+      if (!Array.isArray(entries)) continue;
+      for (const net of entries) {
+        if (net.family === 'IPv4' && !net.internal) {
+          ips.push(net.address);
+        }
+      }
+    }
+  } catch {}
+  return ips;
+}
+
+if (!process.env.LAN_SERVER_NO_LISTEN) {
+  server.listen(PORT, '0.0.0.0', () => {
+    const lanIps = getLocalLanIps();
+    const lanDisplay =
+      lanIps.length > 0
+        ? lanIps.map((ip) => `http://${ip}:${PORT}`).join(', ')
+        : `http://localhost:${PORT}`;
+    console.log('\n===============================================================');
+    console.log('   HỆ THỐNG BÁO CÁO GIAO BAN BỆNH VIỆN - MÁY CHỦ LƯU TRỮ CHUNG  ');
+    console.log('===============================================================');
+    console.log(`- Xem tại máy chủ:         http://localhost:${PORT}`);
+    console.log(`- Các khoa phòng truy cập:   ${lanDisplay}`);
+    console.log(`- Thư mục lưu dữ liệu chung: ${DATA_DIR}`);
+    console.log('===============================================================');
+    console.log(' [!] Toàn bộ dữ liệu của các khoa phòng sẽ được lưu chung tại đây.\n');
+  });
+}
+
+export {
+  getVietnamDateStr,
+  toVietnamIsoString,
+  backupExistingBundle,
+  findBackupsForReportDate,
+  server,
+};

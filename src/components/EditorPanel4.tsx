@@ -13,13 +13,24 @@ import {
   formatDisplayDate,
 } from '../utils/dailyStorage';
 
+type PreviousDayInpatient = {
+  date: string;
+  inpatient: InpatientReportData;
+};
+
 type Props = {
   data: InpatientReportData;
   currentDate?: string;
+  previousInpatientData?: PreviousDayInpatient | null;
   onChange: (next: InpatientReportData) => void;
 };
 
-export default function EditorPanel4({ data, currentDate, onChange }: Props) {
+export default function EditorPanel4({
+  data,
+  currentDate,
+  previousInpatientData,
+  onChange,
+}: Props) {
   function handleDeptChange(
     index: number,
     field: keyof Omit<InpatientDepartment, 'id' | 'name'>,
@@ -37,11 +48,12 @@ export default function EditorPanel4({ data, currentDate, onChange }: Props) {
     });
   }
 
-  // Lấy dữ liệu ngày liền kề trước đó (nếu có)
+  // Lấy dữ liệu ngày liền kề trước đó (ưu tiên từ Server truyền xuống)
   const previousData = useMemo(() => {
+    if (previousInpatientData !== undefined) return previousInpatientData;
     if (!currentDate) return null;
     return getPreviousDayInpatientData(currentDate);
-  }, [currentDate]);
+  }, [previousInpatientData, currentDate]);
 
   // Kiểm tra tình trạng khớp dữ liệu Cũ vs Hiện có
   const syncStatus = useMemo(() => {

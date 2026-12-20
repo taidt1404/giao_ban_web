@@ -144,7 +144,7 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
             <thead>
               <tr>
                 <th style={{ width: '6%' }}>STT</th>
-                <th style={{ width: '16%' }}>Họ và tên/tuổi/địa chỉ/giờ</th>
+                <th style={{ width: '16%' }}>Họ và tên/tuổi/địa chỉ/giờ/bs khám</th>
                 <th style={{ width: '30%' }}>Lý do khám / chẩn đoán sơ bộ</th>
                 <th style={{ width: '21%' }}>Cận lâm sàng</th>
                 <th style={{ width: '13%' }}>Chẩn đoán</th>
@@ -176,9 +176,8 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
                   <tr key={row.id} className="case-table-row">
                     {/* CỘT 1: STT */}
                     <td
-                      className={`cell-center font-bold ${isEditable ? 'editable-cell' : ''} ${
-                        isEditingStt ? 'is-editing' : ''
-                      }`}
+                      className={`cell-center font-bold ${isEditable ? 'editable-cell' : ''} ${isEditingStt ? 'is-editing' : ''
+                        }`}
                       style={{ position: 'relative' }}
                       onClick={() => isEditable && setEditingCell({ rowId: row.id, field: 'stt' })}
                     >
@@ -218,9 +217,8 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
 
                     {/* CỘT 2: HỌ TÊN / TUỔI / ĐỊA CHỈ */}
                     <td
-                      className={`cell-patient-info ${isEditable ? 'editable-cell' : ''} ${
-                        isEditingInfo ? 'is-editing' : ''
-                      }`}
+                      className={`cell-patient-info ${isEditable ? 'editable-cell' : ''} ${isEditingInfo ? 'is-editing' : ''
+                        }`}
                       onClick={() =>
                         isEditable && setEditingCell({ rowId: row.id, field: 'patientInfo' })
                       }
@@ -244,9 +242,8 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
 
                     {/* CỘT 3: LÝ DO KHÁM / CHẨN ĐOÁN SƠ BỘ */}
                     <td
-                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${
-                        isEditingReason ? 'is-editing' : ''
-                      }`}
+                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${isEditingReason ? 'is-editing' : ''
+                        }`}
                       onClick={() =>
                         isEditable && setEditingCell({ rowId: row.id, field: 'reasonAndExam' })
                       }
@@ -267,9 +264,8 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
 
                     {/* CỘT 4: CẬN LÂM SÀNG */}
                     <td
-                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${
-                        isEditingCls ? 'is-editing' : ''
-                      }`}
+                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${isEditingCls ? 'is-editing' : ''
+                        }`}
                       onClick={() =>
                         isEditable && setEditingCell({ rowId: row.id, field: 'subclinical' })
                       }
@@ -290,9 +286,8 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
 
                     {/* CỘT 5: CHẨN ĐOÁN */}
                     <td
-                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${
-                        isEditingDiag ? 'is-editing' : ''
-                      }`}
+                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${isEditingDiag ? 'is-editing' : ''
+                        }`}
                       onClick={() =>
                         isEditable && setEditingCell({ rowId: row.id, field: 'diagnosis' })
                       }
@@ -313,9 +308,8 @@ export default function PatientCaseTableSlidePreview({ data, onChange }: Props) 
 
                     {/* CỘT 6: XỬ TRÍ */}
                     <td
-                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${
-                        isEditingTreat ? 'is-editing' : ''
-                      }`}
+                      className={`cell-pre-line ${isEditable ? 'editable-cell' : ''} ${isEditingTreat ? 'is-editing' : ''
+                        }`}
                       onClick={() =>
                         isEditable && setEditingCell({ rowId: row.id, field: 'treatment' })
                       }

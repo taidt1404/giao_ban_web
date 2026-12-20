@@ -206,12 +206,12 @@ export default function EditorPanelPatientCaseTable({
                   </div>
                   <div>
                     <label style={{ fontSize: '10px', color: '#64748b' }}>
-                      Họ tên / tuổi / địa chỉ / giờ (dòng 1 in đậm):
+                      Họ tên / tuổi / địa chỉ / giờ / bs khám (dòng 1 in đậm):
                     </label>
                     <AutoExpandTextarea
                       value={row.patientInfo}
                       minRows={3}
-                      placeholder="VD: TRẦN VĂN THỎA 56 tuổi&#10;Thôn Lương Phong, Xã Hiệp Hoà&#10;16H50"
+                      placeholder="VD: TRẦN VĂN THỎA 56 tuổi&#10;Thôn Lương Phong, Xã Hiệp Hoà&#10;16H50&#10;BS Hội"
                       onChange={(val) => handleRowChange(index, 'patientInfo', val)}
                     />
                   </div>

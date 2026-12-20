@@ -60,6 +60,18 @@ const LEGACY_STORAGE_KEYS = {
   caseTable: 'giao-ban-patient-case-tables-v1',
 };
 
+export function toVietnamIsoString(date: Date = new Date()): string {
+  const vn = new Date(date.getTime() + 7 * 60 * 60 * 1000);
+  const y = vn.getUTCFullYear();
+  const m = String(vn.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(vn.getUTCDate()).padStart(2, '0');
+  const hh = String(vn.getUTCHours()).padStart(2, '0');
+  const mm = String(vn.getUTCMinutes()).padStart(2, '0');
+  const ss = String(vn.getUTCSeconds()).padStart(2, '0');
+  const ms = String(vn.getUTCMilliseconds()).padStart(3, '0');
+  return `${y}-${m}-${d}T${hh}:${mm}:${ss}.${ms}+07:00`;
+}
+
 export function getTodayString(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -83,6 +95,42 @@ export function getSavedDateList(): string[] {
   } catch {
     return [];
   }
+}
+
+export function saveSavedDateList(dates: string[]): void {
+  try {
+    const uniqueSorted = Array.from(new Set(dates)).sort().reverse();
+    localStorage.setItem(DATES_INDEX_KEY, JSON.stringify(uniqueSorted));
+  } catch {
+    // ignore
+  }
+}
+
+export function serializeBundleContent(
+  bundle: Pick<
+    DailyGiaoBanBundle,
+    | 'date'
+    | 'report'
+    | 'outpatient'
+    | 'afterHours'
+    | 'inpatient'
+    | 'freeTextSlides'
+    | 'soapSlides'
+    | 'monitoring'
+    | 'patientCaseTableSlides'
+  >,
+): string {
+  return JSON.stringify({
+    date: bundle.date,
+    report: bundle.report,
+    outpatient: bundle.outpatient,
+    afterHours: bundle.afterHours,
+    inpatient: bundle.inpatient,
+    freeTextSlides: bundle.freeTextSlides,
+    soapSlides: bundle.soapSlides,
+    monitoring: bundle.monitoring,
+    patientCaseTableSlides: bundle.patientCaseTableSlides,
+  });
 }
 
 export function getActiveDate(): string {
@@ -155,7 +203,7 @@ function tryMigrateLegacyData(targetDate: string): DailyGiaoBanBundle | null {
       soapSlides,
       monitoring,
       patientCaseTableSlides,
-      updatedAt: new Date().toISOString(),
+      updatedAt: toVietnamIsoString(),
     };
 
     saveDailyBundle(migratedBundle);
@@ -199,7 +247,7 @@ export function createDefaultBundle(dateStr: string): DailyGiaoBanBundle {
     soapSlides: defaultSoapSlides,
     monitoring: defaultMonitoringReport,
     patientCaseTableSlides: defaultPatientCaseTableSlides,
-    updatedAt: new Date().toISOString(),
+    updatedAt: toVietnamIsoString(),
   };
 }
 
@@ -351,25 +399,36 @@ export function loadDailyBundle(dateStr: string): {
 }
 
 /**
- * Lưu bundle của một ngày trực vào LocalStorage
+ * Chỉ lưu bản sao vào bộ nhớ trình duyệt (LocalStorage), KHÔNG đẩy lên Server.
+ * Dùng khi mới tải dữ liệu từ Server về để xem.
+ */
+export function cacheBundleLocally(bundle: DailyGiaoBanBundle): void {
+  try {
+    const key = getBundleStorageKey(bundle.date);
+    localStorage.setItem(key, JSON.stringify(bundle));
+
+    const dates = getSavedDateList();
+    if (!dates.includes(bundle.date)) {
+      dates.push(bundle.date);
+      saveSavedDateList(dates);
+    }
+  } catch (err) {
+    console.error(`Lỗi khi cache bundle ngày ${bundle.date}:`, err);
+  }
+}
+
+/**
+ * Lưu bundle của một ngày trực vào LocalStorage và đồng bộ ngầm lên Server
  */
 export function saveDailyBundle(bundle: DailyGiaoBanBundle): void {
   try {
     const updatedBundle: DailyGiaoBanBundle = {
       ...bundle,
-      updatedAt: new Date().toISOString(),
+      updatedAt: toVietnamIsoString(),
     };
 
-    const key = getBundleStorageKey(bundle.date);
-    localStorage.setItem(key, JSON.stringify(updatedBundle));
+    cacheBundleLocally(updatedBundle);
 
-    // Cập nhật index danh sách ngày
-    const dates = getSavedDateList();
-    if (!dates.includes(bundle.date)) {
-      dates.push(bundle.date);
-      dates.sort().reverse();
-      localStorage.setItem(DATES_INDEX_KEY, JSON.stringify(dates));
-    }
     // Tự động đồng bộ ngầm lên Server lưu trữ chung
     apiSaveServerBundle(updatedBundle).catch((err) => {
       console.warn('Không thể kết nối máy chủ LAN để lưu, đã lưu tạm vào bộ nhớ máy:', err);
@@ -377,6 +436,29 @@ export function saveDailyBundle(bundle: DailyGiaoBanBundle): void {
   } catch (err) {
     console.error(`Lỗi khi lưu bundle ngày ${bundle.date}:`, err);
   }
+}
+
+/**
+ * Lưu bundle đồng thời vào LocalStorage và Server, có kiểm tra xung đột (409 Conflict)
+ */
+export async function saveBundleBoth(
+  bundle: DailyGiaoBanBundle,
+  options?: { baseUpdatedAt?: string | null; force?: boolean },
+): Promise<SaveServerResult> {
+  const localCopy: DailyGiaoBanBundle = {
+    ...bundle,
+    updatedAt: toVietnamIsoString(),
+  };
+  cacheBundleLocally(localCopy);
+
+  const serverRes = await apiSaveServerBundle(localCopy, options);
+  if (serverRes.ok && serverRes.updatedAt) {
+    cacheBundleLocally({
+      ...localCopy,
+      updatedAt: serverRes.updatedAt,
+    });
+  }
+  return serverRes;
 }
 
 /**
@@ -445,16 +527,49 @@ export async function apiGetServerBundle(
   }
 }
 
-export async function apiSaveServerBundle(bundle: DailyGiaoBanBundle): Promise<boolean> {
+export type SaveServerResult = {
+  ok: boolean;
+  conflict?: boolean;
+  serverUpdatedAt?: string | null;
+  updatedAt?: string;
+  error?: string;
+};
+
+export async function apiSaveServerBundle(
+  bundle: DailyGiaoBanBundle,
+  options?: { baseUpdatedAt?: string | null; force?: boolean },
+): Promise<SaveServerResult> {
   try {
     const res = await fetch('/api/bundle', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bundle }),
+      body: JSON.stringify({
+        bundle,
+        baseUpdatedAt: options?.baseUpdatedAt,
+        force: options?.force ?? false,
+      }),
     });
-    return res.ok;
-  } catch {
-    return false;
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 409 || json?.conflict) {
+      return {
+        ok: false,
+        conflict: true,
+        serverUpdatedAt: json?.serverUpdatedAt ?? null,
+        error: json?.error,
+      };
+    }
+    if (!res.ok) {
+      return { ok: false, error: json?.error || `HTTP ${res.status}` };
+    }
+    return {
+      ok: true,
+      updatedAt: json?.updatedAt || bundle.updatedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -502,6 +617,56 @@ export async function apiSyncLocalToServer(): Promise<{ success: boolean; synced
   }
 }
 
+export async function apiImportServerBundles(
+  bundles: Record<string, DailyGiaoBanBundle>,
+): Promise<{ success: boolean; importedCount: number; dates?: string[] } | null> {
+  try {
+    const res = await fetch('/api/import-bundles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bundles }),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lấy dữ liệu nội trú ngày gần nhất trước targetDate, ưu tiên đọc từ Server LAN trước
+ */
+export async function fetchPreviousDayInpatientData(
+  targetDate: string,
+  knownDates?: string[],
+): Promise<{ date: string; inpatient: InpatientReportData } | null> {
+  const mergedDates = Array.from(
+    new Set([...(knownDates || []), ...getSavedDateList()]),
+  );
+  const closest = findClosestPreviousDate(targetDate, mergedDates, true);
+  if (!closest) return null;
+
+  try {
+    const serverRes = await apiGetServerBundle(closest);
+    if (serverRes?.isExisting && serverRes.bundle?.inpatient) {
+      cacheBundleLocally(serverRes.bundle);
+      return {
+        date: closest,
+        inpatient: serverRes.bundle.inpatient,
+      };
+    }
+  } catch {
+    // fallback to local
+  }
+
+  const localLoaded = loadDailyBundle(closest);
+  if (!localLoaded.isExisting || !localLoaded.bundle?.inpatient) return null;
+  return {
+    date: closest,
+    inpatient: localLoaded.bundle.inpatient,
+  };
+}
+
 /**
  * Kế thừa thông minh khi sao chép từ ngày cũ sang ngày mới:
  * - Slide 1: Đổi ngày sang targetDateStr
@@ -519,7 +684,7 @@ export function cloneBundleToDate(
 
   cloned.date = targetDateStr;
   cloned.report.reportDate = targetDateStr;
-  cloned.updatedAt = new Date().toISOString();
+  cloned.updatedAt = toVietnamIsoString();
 
   // 1. Reset ngoại trú
   cloned.outpatient.internalClinics = cloned.outpatient.internalClinics.map((c) => ({
@@ -716,6 +881,7 @@ export async function importBackupFromFile(file: File): Promise<{
   message: string;
   importedCount: number;
   latestDate?: string;
+  importedBundles?: Record<string, DailyGiaoBanBundle>;
 }> {
   const text = await file.text();
   return importAllDataFromJson(text);
@@ -743,7 +909,7 @@ export function exportAllDataAsJson(): string {
     appName: 'giao-ban-web',
     appTitle: 'Báo cáo giao ban Bệnh viện Hùng Cường',
     exportVersion: '1.0',
-    exportedAt: new Date().toISOString(),
+    exportedAt: toVietnamIsoString(),
     dates: savedDates,
     bundles: allBundles,
   };
@@ -759,9 +925,11 @@ export function importAllDataFromJson(jsonStr: string): {
   message: string;
   importedCount: number;
   latestDate?: string;
+  importedBundles?: Record<string, DailyGiaoBanBundle>;
 } {
   try {
-    const data = JSON.parse(jsonStr);
+    const normalizedText = jsonStr.includes('\ufffd') ? repairVietnameseText(jsonStr) : jsonStr;
+    const data = JSON.parse(normalizedText);
     if (!data || !data.bundles || typeof data.bundles !== 'object') {
       return {
         success: false,
@@ -773,10 +941,14 @@ export function importAllDataFromJson(jsonStr: string): {
     const bundleEntries = Object.entries(data.bundles) as [string, DailyGiaoBanBundle][];
     let count = 0;
     const allDates = new Set<string>(getSavedDateList());
+    const importedBundles: Record<string, DailyGiaoBanBundle> = {};
 
     bundleEntries.forEach(([dateStr, bundle]) => {
-      if (dateStr && bundle && bundle.report) {
+      if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) && bundle && bundle.report) {
+        ensureDefaultFreeTextSlides(bundle);
+        ensureOutpatientClinics(bundle.outpatient);
         localStorage.setItem(getBundleStorageKey(dateStr), JSON.stringify(bundle));
+        importedBundles[dateStr] = bundle;
         allDates.add(dateStr);
         count++;
       }
@@ -793,6 +965,7 @@ export function importAllDataFromJson(jsonStr: string): {
       message: `Đã khôi phục thành công ${count} ngày báo cáo giao ban!`,
       importedCount: count,
       latestDate,
+      importedBundles,
     };
   } catch (err) {
     return {

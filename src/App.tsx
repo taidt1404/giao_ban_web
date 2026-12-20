@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   FileText,
   Printer,
@@ -68,8 +68,11 @@ import {
   getActiveDate,
   setActiveDate,
   getSavedDateList,
+  saveSavedDateList,
   loadDailyBundle,
-  saveDailyBundle,
+  cacheBundleLocally,
+  saveBundleBoth,
+  serializeBundleContent,
   createDefaultBundle,
   cloneBundleToDate,
   findClosestPreviousDate,
@@ -82,11 +85,16 @@ import {
   apiGetServerDates,
   apiGetServerBundle,
   apiSyncLocalToServer,
+  apiImportServerBundles,
+  fetchPreviousDayInpatientData,
+  syncInpatientOldFromPrevious,
   ensureOutpatientClinics,
   getTodayString,
+  toVietnamIsoString,
 } from './utils/dailyStorage';
 import DateSelectorBar from './components/DateSelectorBar';
 import UninitializedDateModal from './components/UninitializedDateModal';
+import SaveConflictModal from './components/SaveConflictModal';
 
 // Nạp sẵn dữ liệu của ngày đang hoạt động (hỗ trợ auto-migration ngày đầu tiên)
 const initialLoad = loadDailyBundle(getActiveDate());
@@ -104,6 +112,12 @@ export default function App() {
     isOpen: boolean;
     targetDate: string;
     closestDate?: string;
+  } | null>(null);
+  const [conflictModal, setConflictModal] = useState<{
+    isOpen: boolean;
+    targetDate: string;
+    serverUpdatedAt: string | null;
+    pendingBundle: DailyGiaoBanBundle;
   } | null>(null);
 
   const [report, setReport] = useState<ReportData>(initialBundle.report);
@@ -131,6 +145,7 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isEditorCollapsed, setIsEditorCollapsed] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   const applyBundleToStates = useCallback((bundle: DailyGiaoBanBundle) => {
     ensureOutpatientClinics(bundle.outpatient);
@@ -155,7 +170,7 @@ export default function App() {
       soapSlides,
       monitoring,
       patientCaseTableSlides,
-      updatedAt: new Date().toISOString(),
+      updatedAt: toVietnamIsoString(),
     };
   }, [
     currentDate,
@@ -281,97 +296,268 @@ export default function App() {
   }, [isFullscreen, totalSlideCount]);
 
   const [isServerMode, setIsServerMode] = useState<boolean>(false);
+  const [previousDayInpatient, setPreviousDayInpatient] = useState<{
+    date: string;
+    inpatient: InpatientReportData;
+  } | null>(null);
 
-  // Đồng bộ với máy chủ lưu trữ tập trung khi khởi động
+  // Theo dõi phiên bản dữ liệu đã tải từ máy chủ và snapshot cuối để biết người dùng có thực sự sửa hay không
+  const lastLoadedUpdatedAtRef = useRef<string | null>(
+    initialLoad.isExisting ? initialBundle.updatedAt || null : null,
+  );
+  const lastSavedSnapshotRef = useRef<string>(serializeBundleContent(initialBundle));
+  const currentDateRef = useRef<string>(currentDate);
+  currentDateRef.current = currentDate;
+
+  const markSyncedState = useCallback(
+    (bundle: DailyGiaoBanBundle, updatedAtOverride?: string | null) => {
+      lastLoadedUpdatedAtRef.current =
+        updatedAtOverride !== undefined ? updatedAtOverride : bundle.updatedAt || null;
+      lastSavedSnapshotRef.current = serializeBundleContent(bundle);
+    },
+    [],
+  );
+
+  const hasUnsavedChanges = useCallback(() => {
+    return serializeBundleContent(getCurrentBundle()) !== lastSavedSnapshotRef.current;
+  }, [getCurrentBundle]);
+
+  const mergeDateIntoList = useCallback((dateStr: string) => {
+    setSavedDates((prev) => {
+      const merged = Array.from(new Set([...prev, ...getSavedDateList(), dateStr]))
+        .sort()
+        .reverse();
+      return merged;
+    });
+  }, []);
+
+  // Lưu lên cả máy chủ và local có kiểm tra xung đột (409 Conflict)
+  const saveWithConflictCheck = useCallback(
+    async (
+      bundle: DailyGiaoBanBundle,
+      options?: {
+        baseUpdatedAt?: string | null;
+        force?: boolean;
+        statusPrefix?: string;
+      },
+    ): Promise<boolean> => {
+      const baseUpdatedAt =
+        options?.baseUpdatedAt !== undefined
+          ? options.baseUpdatedAt
+          : lastLoadedUpdatedAtRef.current;
+
+      const res = await saveBundleBoth(bundle, {
+        baseUpdatedAt,
+        force: options?.force,
+      });
+
+      if (res.conflict) {
+        setConflictModal({
+          isOpen: true,
+          targetDate: bundle.date,
+          serverUpdatedAt: res.serverUpdatedAt ?? null,
+          pendingBundle: bundle,
+        });
+        return false;
+      }
+
+      if (res.ok) {
+        markSyncedState(bundle, res.updatedAt || bundle.updatedAt);
+        mergeDateIntoList(bundle.date);
+        const now = new Date();
+        const timeStr = now.toLocaleTimeString('vi-VN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        setSavedAt(
+          options?.statusPrefix ||
+            `Đã lưu máy chủ ${timeStr} (${formatDisplayDate(bundle.date)})`,
+        );
+        return true;
+      }
+
+      // Ngoại tuyến / không kết nối được máy chủ -> đã được cacheBundleLocally lưu tạm
+      mergeDateIntoList(bundle.date);
+      setSavedAt(`Đã lưu cục bộ (chưa kết nối máy chủ) - ${formatDisplayDate(bundle.date)}`);
+      return true;
+    },
+    [markSyncedState, mergeDateIntoList],
+  );
+
+  // Đồng bộ dữ liệu nội trú ngày trước đó từ Server LAN (cho Slide 4 đối soát Cũ vs. Hiện có)
+  useEffect(() => {
+    let active = true;
+    fetchPreviousDayInpatientData(currentDate, savedDates).then((prevData) => {
+      if (active) {
+        setPreviousDayInpatient(prevData);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentDate, savedDates]);
+
+  // Đồng bộ với máy chủ lưu trữ tập trung khi khởi động (chạy 1 lần khi mở trang)
   useEffect(() => {
     let isMounted = true;
+    let serverReady = false;
+
+    async function refreshActiveFromServerIfNewer() {
+      if (!serverReady || !isMounted || document.hidden) return;
+      const activeDate = currentDateRef.current;
+
+      // Nếu tab để qua nửa đêm và chưa chỉnh sửa gì -> tự bật khóa bảo vệ ngày cũ
+      if (activeDate < getTodayString() && !hasUnsavedChanges()) {
+        setIsDateLocked(true);
+      }
+
+      const serverRes = await apiGetServerBundle(activeDate);
+      if (!isMounted || currentDateRef.current !== activeDate) return;
+
+      if (serverRes?.isExisting && serverRes.bundle) {
+        const serverTime = serverRes.bundle.updatedAt
+          ? new Date(serverRes.bundle.updatedAt).getTime()
+          : 0;
+        const baseTime = lastLoadedUpdatedAtRef.current
+          ? new Date(lastLoadedUpdatedAtRef.current).getTime()
+          : 0;
+
+        if (serverTime > baseTime) {
+          if (!hasUnsavedChanges()) {
+            applyBundleToStates(serverRes.bundle);
+            cacheBundleLocally(serverRes.bundle);
+            markSyncedState(serverRes.bundle);
+            const nowStr = new Date().toLocaleTimeString('vi-VN', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            });
+            setSavedAt(
+              `Đã cập nhật bản mới từ máy chủ (${nowStr}) - ${formatDisplayDate(activeDate)}`,
+            );
+          } else {
+            setSavedAt(
+              `⚠️ Máy khác vừa lưu bản mới (${formatDisplayDate(activeDate)}) — bấm Lưu để xử lý`,
+            );
+          }
+        }
+      }
+    }
 
     async function initServer() {
       const isAvailable = await apiCheckServer();
       if (!isAvailable || !isMounted) return;
+      serverReady = true;
       setIsServerMode(true);
 
-      // Bước 1: Nếu client này có dữ liệu trong LocalStorage (máy của bạn đã nhập 5 ngày bao gồm 1/9/2026),
-      // tự động đồng bộ đẩy toàn bộ lên Server để lưu vào server-data!
+      // Bước 1: Chỉ bổ sung lên Server các ngày CHƯA TỒN TẠI trên Server (tuyệt đối không ghi đè)
       await apiSyncLocalToServer();
 
       // Bước 2: Lấy danh sách ngày chuẩn nhất từ Server
       const serverDates = await apiGetServerDates();
       if (serverDates && serverDates.length > 0 && isMounted) {
         setSavedDates(serverDates);
-        localStorage.setItem('giao-ban-saved-dates-index-v1', JSON.stringify(serverDates));
+        saveSavedDateList(serverDates);
+      }
 
-        // Bước 3: Tải dữ liệu của ngày đang mở từ Server
-        const serverBundleRes = await apiGetServerBundle(currentDate);
-        if (serverBundleRes && serverBundleRes.isExisting && serverBundleRes.bundle && isMounted) {
+      // Bước 3: Tải bản chuẩn của ngày đang mở từ Server (CHỈ cache cục bộ, KHÔNG đẩy ngược lên Server)
+      const activeDateAtStart = currentDateRef.current;
+      const serverBundleRes = await apiGetServerBundle(activeDateAtStart);
+      if (!isMounted || currentDateRef.current !== activeDateAtStart) return;
+
+      if (serverBundleRes && serverBundleRes.isExisting && serverBundleRes.bundle) {
+        if (!hasUnsavedChanges()) {
           applyBundleToStates(serverBundleRes.bundle);
-          saveDailyBundle(serverBundleRes.bundle);
-          setSavedAt(`Máy chủ LAN - Bản lưu ngày ${formatDisplayDate(currentDate)}`);
+          cacheBundleLocally(serverBundleRes.bundle);
+          markSyncedState(serverBundleRes.bundle);
+          setSavedAt(`Máy chủ LAN - Bản lưu ngày ${formatDisplayDate(activeDateAtStart)}`);
         }
+      } else {
+        lastLoadedUpdatedAtRef.current = null;
       }
     }
 
     initServer();
 
+    function handleVisibilityChange() {
+      if (!document.hidden && serverReady) {
+        apiGetServerDates().then((dates) => {
+          if (dates && dates.length > 0 && isMounted) {
+            setSavedDates(dates);
+            saveSavedDateList(dates);
+          }
+        });
+        refreshActiveFromServerIfNewer();
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     // Định kỳ 20s cập nhật danh sách ngày từ máy chủ nếu các khoa phòng khác có thêm ngày mới
     const interval = setInterval(async () => {
-      if (!document.hidden) {
+      if (!document.hidden && serverReady) {
         const dates = await apiGetServerDates();
         if (dates && dates.length > 0 && isMounted) {
           setSavedDates(dates);
+          saveSavedDateList(dates);
         }
       }
     }, 20000);
 
     return () => {
       isMounted = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearInterval(interval);
     };
-  }, [currentDate, applyBundleToStates]);
+  }, [applyBundleToStates, hasUnsavedChanges, markSyncedState]);
 
-  function handleSave() {
+  async function handleSave() {
+    if (isSaving) return;
     if (isDateLocked) {
       alert(
         'Báo cáo của ngày cũ đang ở chế độ khóa bảo vệ.\n\nVui lòng bấm "Mở khóa chỉnh sửa" ở thanh cảnh báo phía trên trước khi lưu!',
       );
       return;
     }
-    const bundle = getCurrentBundle();
-    saveDailyBundle(bundle);
-    setSavedDates(getSavedDateList());
-    const now = new Date();
-    const timeStr = now.toLocaleTimeString('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-    setSavedAt(
-      `Đã lưu ${isServerMode ? 'máy chủ' : ''} ${timeStr} (${formatDisplayDate(currentDate)})`,
-    );
+    try {
+      setIsSaving(true);
+      const bundle = getCurrentBundle();
+      await saveWithConflictCheck(bundle);
+    } finally {
+      setIsSaving(false);
+    }
   }
 
   // Xử lý chọn ngày từ DateSelectorBar
   const handleSelectDate = useCallback(
     async (newDateStr: string) => {
-      // Tự động lưu ngày hiện tại trước khi chuyển (chỉ lưu nếu ngày hiện tại KHÔNG bị khóa)
-      if (!isDateLocked) {
+      // Chỉ tự động lưu trước khi chuyển nếu ngày đang mở KHÔNG bị khóa, KHÔNG phải ngày cũ theo thời gian thực, VÀ thực sự có chỉnh sửa
+      const isCurrentPast = currentDate < getTodayString();
+      if (!isDateLocked && !isCurrentPast && hasUnsavedChanges()) {
         const currentBundle = getCurrentBundle();
-        saveDailyBundle(currentBundle);
+        const savedOk = await saveWithConflictCheck(currentBundle);
+        if (!savedOk) {
+          // Đang có xung đột dữ liệu -> giữ lại ở ngày hiện tại để người dùng xử lý hộp thoại
+          return;
+        }
       }
 
       // Đặt lại trạng thái khóa cho ngày mới
       const newIsPast = newDateStr < getTodayString();
       setIsDateLocked(newIsPast);
 
-      // 1. Ưu tiên tải dữ liệu từ Máy chủ LAN trước
+      // 1. Ưu tiên tải dữ liệu từ Máy chủ LAN trước (CHỈ hiển thị & cache, KHÔNG ghi đè ngược lên Server)
       let loadedBundle: DailyGiaoBanBundle | null = null;
       let isExisting = false;
+      let loadedFromServer = false;
 
       try {
         const serverRes = await apiGetServerBundle(newDateStr);
         if (serverRes && serverRes.isExisting && serverRes.bundle) {
           loadedBundle = serverRes.bundle;
           isExisting = true;
+          loadedFromServer = true;
         }
       } catch {
         // fallback to local
@@ -386,14 +572,17 @@ export default function App() {
 
       if (isExisting && loadedBundle) {
         applyBundleToStates(loadedBundle);
-        saveDailyBundle(loadedBundle);
+        cacheBundleLocally(loadedBundle);
+        markSyncedState(loadedBundle, loadedFromServer ? loadedBundle.updatedAt || null : null);
         setCurrentDate(newDateStr);
         setActiveDate(newDateStr);
-        setSavedDates(getSavedDateList());
-        setSavedAt(`Bản lưu ngày ${formatDisplayDate(newDateStr)}`);
+        mergeDateIntoList(newDateStr);
+        setSavedAt(
+          `${loadedFromServer ? 'Máy chủ LAN - ' : ''}Bản lưu ngày ${formatDisplayDate(newDateStr)}`,
+        );
       } else {
         // Ngày chưa từng tạo -> mở modal hỏi người dùng
-        const dates = getSavedDateList();
+        const dates = savedDates.length > 0 ? savedDates : getSavedDateList();
         const closest = findClosestPreviousDate(newDateStr, dates);
         setUninitModal({
           isOpen: true,
@@ -402,80 +591,162 @@ export default function App() {
         });
       }
     },
-    [isDateLocked, getCurrentBundle, applyBundleToStates],
+    [
+      currentDate,
+      isDateLocked,
+      savedDates,
+      hasUnsavedChanges,
+      getCurrentBundle,
+      saveWithConflictCheck,
+      applyBundleToStates,
+      markSyncedState,
+      mergeDateIntoList,
+    ],
   );
 
-  // Modal: Xác nhận sao chép từ ngày cũ
+  // Modal: Xác nhận sao chép từ ngày cũ (lấy nguồn chuẩn từ Server trước)
   const handleConfirmClone = useCallback(
-    (sourceDate: string) => {
+    async (sourceDate: string) => {
       if (!uninitModal) return;
       const targetDate = uninitModal.targetDate;
-      const sourceLoaded = loadDailyBundle(sourceDate);
-      const cloned = cloneBundleToDate(sourceLoaded.bundle, targetDate);
-      saveDailyBundle(cloned);
+
+      let sourceBundle: DailyGiaoBanBundle | null = null;
+      try {
+        const serverSource = await apiGetServerBundle(sourceDate);
+        if (serverSource?.isExisting && serverSource.bundle) {
+          sourceBundle = serverSource.bundle;
+        }
+      } catch {
+        // fallback to local
+      }
+      if (!sourceBundle) {
+        sourceBundle = loadDailyBundle(sourceDate).bundle;
+      }
+
+      const cloned = cloneBundleToDate(sourceBundle, targetDate);
       applyBundleToStates(cloned);
       setCurrentDate(targetDate);
       setActiveDate(targetDate);
       setIsDateLocked(targetDate < getTodayString());
-      setSavedDates(getSavedDateList());
-      setSavedAt(`Đã kế thừa từ ngày ${formatDisplayDate(sourceDate)}`);
       setUninitModal(null);
+
+      await saveWithConflictCheck(cloned, {
+        baseUpdatedAt: null,
+        statusPrefix: `Đã kế thừa từ ngày ${formatDisplayDate(sourceDate)}`,
+      });
     },
-    [uninitModal, applyBundleToStates],
+    [uninitModal, applyBundleToStates, saveWithConflictCheck],
   );
 
-  // Modal: Tạo ngày mới trắng / mặc định
-  const handleConfirmDefault = useCallback(() => {
+  // Modal: Tạo ngày mới trắng / mặc định (tự kế thừa số Cũ từ Server ngày trước nếu có)
+  const handleConfirmDefault = useCallback(async () => {
     if (!uninitModal) return;
     const targetDate = uninitModal.targetDate;
     const defaultBundle = createDefaultBundle(targetDate);
-    saveDailyBundle(defaultBundle);
+
+    const prevData = await fetchPreviousDayInpatientData(targetDate, savedDates);
+    if (prevData?.inpatient) {
+      defaultBundle.inpatient = syncInpatientOldFromPrevious(
+        defaultBundle.inpatient,
+        prevData.inpatient,
+      );
+    }
+
     applyBundleToStates(defaultBundle);
     setCurrentDate(targetDate);
     setActiveDate(targetDate);
     setIsDateLocked(targetDate < getTodayString());
-    setSavedDates(getSavedDateList());
-    setSavedAt(`Ngày mới (${formatDisplayDate(targetDate)}) - Mặc định`);
     setUninitModal(null);
-  }, [uninitModal, applyBundleToStates]);
+
+    await saveWithConflictCheck(defaultBundle, {
+      baseUpdatedAt: null,
+      statusPrefix: `Ngày mới (${formatDisplayDate(targetDate)}) - Mặc định`,
+    });
+  }, [uninitModal, savedDates, applyBundleToStates, saveWithConflictCheck]);
 
   // Sao chép nhanh ngày hiện tại sang một ngày cụ thể
   const handleCloneCurrentToDate = useCallback(
-    (targetDate: string) => {
+    async (targetDate: string) => {
       const currentBundle = getCurrentBundle();
-      if (!isDateLocked) {
-        saveDailyBundle(currentBundle);
+      const isCurrentPast = currentDate < getTodayString();
+      if (!isDateLocked && !isCurrentPast && hasUnsavedChanges()) {
+        const savedOk = await saveWithConflictCheck(currentBundle);
+        if (!savedOk) return;
       }
+
       const cloned = cloneBundleToDate(currentBundle, targetDate);
-      saveDailyBundle(cloned);
       applyBundleToStates(cloned);
       setCurrentDate(targetDate);
       setActiveDate(targetDate);
       setIsDateLocked(targetDate < getTodayString());
-      setSavedDates(getSavedDateList());
-      setSavedAt(`Đã sao chép sang ngày ${formatDisplayDate(targetDate)}`);
+
+      await saveWithConflictCheck(cloned, {
+        baseUpdatedAt: null,
+        statusPrefix: `Đã sao chép sang ngày ${formatDisplayDate(targetDate)}`,
+      });
     },
-    [isDateLocked, getCurrentBundle, applyBundleToStates],
+    [
+      currentDate,
+      isDateLocked,
+      hasUnsavedChanges,
+      getCurrentBundle,
+      applyBundleToStates,
+      saveWithConflictCheck,
+    ],
   );
 
   // Sao lưu toàn bộ JSON
   const handleExportBackup = useCallback(() => {
-    // Lưu ngày hiện tại trước
-    saveDailyBundle(getCurrentBundle());
+    if (!isDateLocked && currentDate >= getTodayString() && hasUnsavedChanges()) {
+      cacheBundleLocally(getCurrentBundle());
+    }
     downloadBackupFile();
-  }, [getCurrentBundle]);
+  }, [isDateLocked, currentDate, hasUnsavedChanges, getCurrentBundle]);
 
-  // Nhập dữ liệu sao lưu JSON
+  // Nhập dữ liệu sao lưu JSON (hỗ trợ đẩy lên Server LAN nếu đang kết nối máy chủ)
   const handleImportBackup = useCallback(
     async (file: File) => {
       try {
         const result = await importBackupFromFile(file);
         if (result.success) {
-          alert(result.message);
+          let syncedToServer = false;
+          if (result.importedBundles && Object.keys(result.importedBundles).length > 0) {
+            const serverOn = isServerMode || (await apiCheckServer());
+            if (serverOn) {
+              const confirmPush = window.confirm(
+                `Đã đọc thành công ${result.importedCount} ngày từ tệp sao lưu.\n\nBạn có muốn ĐỒNG BỘ LÊN MÁY CHỦ LAN luôn không?\n(Bản cũ trên máy chủ sẽ được sao lưu tự động trước khi cập nhật)`,
+              );
+              if (confirmPush) {
+                const pushRes = await apiImportServerBundles(result.importedBundles);
+                if (pushRes?.success) {
+                  syncedToServer = true;
+                  if (pushRes.dates) {
+                    setSavedDates(pushRes.dates);
+                    saveSavedDateList(pushRes.dates);
+                  }
+                } else {
+                  alert('Không thể đẩy dữ liệu lên máy chủ LAN, dữ liệu tạm thời chỉ lưu ở máy này.');
+                }
+              }
+            }
+          }
+
           const reloaded = loadDailyBundle(currentDate);
           applyBundleToStates(reloaded.bundle);
-          setSavedDates(getSavedDateList());
-          setSavedAt(`Đã nhập dữ liệu (${result.importedCount} ngày)`);
+          markSyncedState(reloaded.bundle, syncedToServer ? reloaded.bundle.updatedAt || null : null);
+          if (!syncedToServer) {
+            setSavedDates(getSavedDateList());
+          }
+          setSavedAt(
+            syncedToServer
+              ? `Đã khôi phục & đồng bộ máy chủ (${result.importedCount} ngày)`
+              : `Đã nhập dữ liệu cục bộ (${result.importedCount} ngày)`,
+          );
+          if (!syncedToServer) {
+            alert(result.message);
+          } else {
+            alert(`Đã khôi phục và đồng bộ lên máy chủ LAN thành công ${result.importedCount} ngày!`);
+          }
         } else {
           alert(result.message);
         }
@@ -484,8 +755,31 @@ export default function App() {
         alert('Tệp dữ liệu sao lưu không đúng định dạng!');
       }
     },
-    [currentDate, applyBundleToStates],
+    [currentDate, isServerMode, applyBundleToStates, markSyncedState],
   );
+
+  // Xử lý hộp thoại xung đột dữ liệu
+  const handleConflictLoadServer = useCallback(async () => {
+    if (!conflictModal) return;
+    const targetDate = conflictModal.targetDate;
+    const serverRes = await apiGetServerBundle(targetDate);
+    if (serverRes?.isExisting && serverRes.bundle) {
+      applyBundleToStates(serverRes.bundle);
+      cacheBundleLocally(serverRes.bundle);
+      markSyncedState(serverRes.bundle);
+      setSavedAt(`Đã tải bản mới nhất từ máy chủ (${formatDisplayDate(targetDate)})`);
+      setConflictModal(null);
+    } else {
+      alert('Không thể tải dữ liệu mới từ máy chủ. Vui lòng thử lại!');
+    }
+  }, [conflictModal, applyBundleToStates, markSyncedState]);
+
+  const handleConflictForceOverwrite = useCallback(async () => {
+    if (!conflictModal) return;
+    const pending = conflictModal.pendingBundle;
+    setConflictModal(null);
+    await saveWithConflictCheck(pending, { force: true });
+  }, [conflictModal, saveWithConflictCheck]);
 
   function handleReset() {
     if (isDateLocked) {
@@ -496,7 +790,7 @@ export default function App() {
     }
     if (window.confirm('Bạn có chắc muốn khôi phục về dữ liệu mẫu mặc định của trang này?')) {
       if (activeSlide === 1) {
-        setReport(defaultReport);
+        setReport({ ...defaultReport, reportDate: currentDate });
       } else if (activeSlide === 2) {
         setOutpatient(defaultOutpatientReport);
       } else if (activeSlide === 3) {
@@ -505,20 +799,32 @@ export default function App() {
         setInpatient(defaultInpatientReport);
       } else if (activeSlide >= 5 && activeSlide < 5 + freeTextSlides.length) {
         const freeIndex = activeSlide - 5;
+        if (freeIndex >= defaultFreeTextSlides.length) {
+          alert('Slide văn bản thêm mới không có mẫu mặc định riêng.');
+          return;
+        }
         const list = [...freeTextSlides];
-        if (freeIndex === 0) list[0] = defaultFreeTextSlides[0];
+        list[freeIndex] = defaultFreeTextSlides[freeIndex];
         setFreeTextSlides(list);
       } else if (activeSlide < 5 + freeTextSlides.length + soapSlides.length) {
         const soapIndex = activeSlide - 5 - freeTextSlides.length;
+        if (soapIndex >= defaultSoapSlides.length) {
+          alert('Slide ca bệnh SOAP thêm mới không có mẫu mặc định riêng.');
+          return;
+        }
         const list = [...soapSlides];
-        if (soapIndex === 0) list[0] = defaultSoapSlides[0];
+        list[soapIndex] = defaultSoapSlides[soapIndex];
         setSoapSlides(list);
       } else if (activeSlide === 5 + freeTextSlides.length + soapSlides.length) {
         setMonitoring(defaultMonitoringReport);
       } else {
         const caseIndex = activeSlide - (6 + freeTextSlides.length + soapSlides.length);
+        if (caseIndex >= defaultPatientCaseTableSlides.length) {
+          alert('Slide bảng ca bệnh thêm mới không có mẫu mặc định riêng.');
+          return;
+        }
         const list = [...patientCaseTableSlides];
-        if (caseIndex === 0) list[0] = defaultPatientCaseTableSlides[0];
+        list[caseIndex] = defaultPatientCaseTableSlides[caseIndex];
         setPatientCaseTableSlides(list);
       }
       setSavedAt(`Đã khôi phục mẫu Slide ${activeSlide}`);
@@ -752,15 +1058,15 @@ export default function App() {
           <button
             className="primary-button"
             onClick={handleSave}
-            disabled={isDateLocked}
+            disabled={isDateLocked || isSaving}
             title={
               isDateLocked
                 ? 'Báo cáo ngày cũ đang khóa, hãy bấm Mở khóa ở trên để lưu'
                 : 'Lưu báo cáo vào máy chủ'
             }
           >
-            <Save size={16} />
-            Lưu báo cáo
+            {isSaving ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
+            {isSaving ? 'Đang lưu...' : 'Lưu báo cáo'}
           </button>
         </div>
       </header>
@@ -1067,6 +1373,7 @@ export default function App() {
               <Slide4Preview
                 data={inpatient}
                 currentDate={currentDate}
+                previousInpatientData={previousDayInpatient}
                 onChange={isFullscreen || isDateLocked ? undefined : setInpatient}
               />
             )}
@@ -1113,6 +1420,7 @@ export default function App() {
             <EditorPanel4
               data={inpatient}
               currentDate={currentDate}
+              previousInpatientData={previousDayInpatient}
               onChange={setInpatient}
             />
           )}
@@ -1166,6 +1474,16 @@ export default function App() {
           onConfirmClone={handleConfirmClone}
           onConfirmDefault={handleConfirmDefault}
           onCancel={() => setUninitModal(null)}
+        />
+      )}
+
+      {conflictModal?.isOpen && (
+        <SaveConflictModal
+          targetDate={conflictModal.targetDate}
+          serverUpdatedAt={conflictModal.serverUpdatedAt}
+          onLoadServerLatest={handleConflictLoadServer}
+          onForceOverwrite={handleConflictForceOverwrite}
+          onCancel={() => setConflictModal(null)}
         />
       )}
     </div>
